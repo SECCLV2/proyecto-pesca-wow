@@ -39,14 +39,49 @@ y **no le afectan los gráficos**.
    donde cae el anzuelo. Queda guardado.
 4. Usa los **botones** del panel: **INICIAR / DETENER / REINICIAR / APAGAR**.
 
-> **En WoW, una sola vez** (chat del juego), para que funcione con el juego de
-> fondo y suene la mordida:
+> **En WoW, una sola vez** (chat del juego), para que la detección sea correcta:
 > ```
-> /console Sound_EnableSoundWhenGameIsInBG 1
-> /console maxFPSBk 60
+> /console Sound_EnableSoundWhenGameIsInBG 1   (suena la mordida de fondo)
+> /console maxFPSBk 60                          (renderiza de fondo)
+> /console nameplateShowEnemies 0               (oculta nameplates = evita falsos)
 > ```
 > Y sube el volumen de efectos. Ideal usar **dos monitores** (juego en uno,
-> panel en el otro).
+> panel + CMD en el otro).
+
+### Para que la coordenada sea EXACTA (lo verificamos en vivo)
+
+- **Mantén el personaje quieto.** Si se mueve, el lanzamiento falla
+  ("No puedes hacer eso en movimiento").
+- **Oculta los nameplates** (comando de arriba): son barras estables que el
+  "ojo" podría confundir con el anzuelo.
+- **Zona de agua ceñida** al punto donde cae el anzuelo (no a toda la pantalla):
+  así el anzuelo es lo único estable y la coordenada sale exacta.
+- El detector **solo reporta cuando la detección es ESTABLE** (el anzuelo real
+  se queda quieto; el ruido del agua salta). Por eso ya **no da coordenadas
+  falsas** cuando no hay anzuelo.
+
+### Ventana CMD de coordenadas (aparte)
+
+Al abrir el detector se abre sola una ventana negra **"Coordenada de clic"** que
+**solo** muestra:
+- La **coordenada** en pantalla donde está el anzuelo (donde clicar).
+- Debajo, la **frase** de cuándo clicar (p. ej. *"¡AHORA! HAZ CLIC YA"* en la
+  mordida).
+- **Fecha y hora** de cada reporte y un **histórico** de eventos.
+- El **contador** de lanzamientos del periodo y el **total histórico**.
+
+No menciona ningún juego y **no hace clic**: el clic lo das tú.
+
+### Contador e histórico de lanzamientos
+
+- El contador sube con cada lanzamiento del periodo activo.
+- Cada periodo (de INICIAR a DETENER/APAGAR) se guarda en **`historial.csv`**
+  (inicio, fin, duración, lanzamientos) → sirve para saber cuántas veces lanzó
+  en un lapso de funcionamiento.
+- Los eventos (anzuelo, mordidas) con fecha y hora quedan en
+  **`historial_reportes.csv`**.
+- **Programar por horario** (opcional): crea un archivo `horario.txt` con una
+  línea `08:00-10:00` y el agente solo lanzará dentro de esa franja.
 
 ### Teclas
 `espacio` auto-lanzar on/off · `c` lanzar · `w` aprender agua · `r` zona ·

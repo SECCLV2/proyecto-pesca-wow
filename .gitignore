@@ -5,7 +5,11 @@ __pycache__/
 
 # Archivos que dependen de cada PC / de cada sesion
 roi.json
+coordenada.txt
 registro_pesca.csv
+historial.csv
+historial_reportes.csv
+horario.txt
 frames/
 *.jpg
 *.png

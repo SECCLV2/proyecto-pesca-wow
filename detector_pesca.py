@@ -29,12 +29,15 @@ teclas:  espacio=auto on/off  c=lanzar  w=aprender agua  r=zona  p=pausa
 """
 
 import os
+import sys
 import csv
 import time
 import json
 import threading
+import subprocess
 import ctypes
 from collections import deque
+from datetime import datetime
 
 import numpy as np
 import cv2
@@ -58,6 +61,9 @@ AUTOR = "CUERVO 49 ;)"
 AQUI = os.path.dirname(os.path.abspath(__file__))
 ROI_FILE = os.path.join(AQUI, "roi.json")
 CSV_LOG = os.path.join(AQUI, "registro_pesca.csv")
+COORD_FILE = os.path.join(AQUI, "coordenada.txt")   # lo lee la ventana CMD aparte
+HIST_FILE = os.path.join(AQUI, "historial.csv")     # historico de periodos
+HORARIO_FILE = os.path.join(AQUI, "horario.txt")    # opcional: "08:00-10:00"
 TECLA_PESCA_VK = 0x31             # tecla "1"
 TECLA_PESCA_SCAN = 0x02
 TITULO_JUEGO = "World of Warcraft"
@@ -236,6 +242,44 @@ def gtp(win, name, default):
         return default
 
 
+def confirmar_estable(buf, radio=20, minimo=4):
+    """Devuelve la coordenada SOLO si las ultimas detecciones estan juntas
+    (el anzuelo real se queda quieto; el ruido del agua salta de sitio)."""
+    pts = [p for p in buf if p is not None]
+    if len(pts) < minimo:
+        return None
+    pts = pts[-minimo:]
+    mx = int(np.median([p[0] for p in pts]))
+    my = int(np.median([p[1] for p in pts]))
+    if all(np.hypot(p[0] - mx, p[1] - my) <= radio for p in pts):
+        return (mx, my)
+    return None
+
+
+def en_horario():
+    """True si NO hay horario, o si la hora actual cae dentro del horario
+    'HH:MM-HH:MM' escrito en horario.txt."""
+    try:
+        txt = open(HORARIO_FILE, encoding="utf-8").read().strip()
+        a, b = (s.strip() for s in txt.split("-"))
+        return a <= datetime.now().strftime("%H:%M") <= b
+    except Exception:
+        return True
+
+
+def cargar_historico():
+    """Devuelve (total_lanzamientos, numero_de_sesiones) del historial.csv."""
+    total = sesiones = 0
+    try:
+        with open(HIST_FILE, newline="", encoding="utf-8") as f:
+            for row in csv.DictReader(f):
+                total += int(row.get("lanzamientos", 0))
+                sesiones += 1
+    except Exception:
+        pass
+    return total, sesiones
+
+
 def main():
     print(__doc__)
     if not HAS_AUDIO:
@@ -283,6 +327,15 @@ def main():
     oido = EscuchaMordida()
     oido.start()
 
+    # Ventana CMD aparte que SOLO muestra la coordenada del clic (sin nada del juego)
+    cmd_proc = None
+    try:
+        cmd_proc = subprocess.Popen(
+            [sys.executable, os.path.join(AQUI, "coordenada_cmd.py")],
+            creationflags=subprocess.CREATE_NEW_CONSOLE)
+    except Exception as e:
+        print("[coord] no pude abrir la ventana CMD:", e)
+
     activo = True
     AUTOCAST = True
     estado, t_estado = "lanzar", time.time()
@@ -291,18 +344,53 @@ def main():
     beep_on = True
     pausado = False
 
+    # --- contadores e historico de periodos ---
+    estables = deque(maxlen=6)          # ultimas detecciones (para exigir estabilidad)
+    lanz_sesion = 0                     # lanzamientos del periodo actual
+    total_hist, sesiones_hist = cargar_historico()
+    periodo = {"inicio": None}
+
+    def abrir_periodo():
+        if periodo["inicio"] is None:
+            periodo["inicio"] = datetime.now()
+            print("[periodo] iniciado")
+
+    def cerrar_periodo():
+        nonlocal lanz_sesion, total_hist, sesiones_hist
+        if periodo["inicio"] is None:
+            return
+        fin = datetime.now()
+        nuevo = not os.path.exists(HIST_FILE)
+        with open(HIST_FILE, "a", newline="", encoding="utf-8") as f:
+            w = csv.writer(f)
+            if nuevo:
+                w.writerow(["inicio", "fin", "duracion", "lanzamientos"])
+            w.writerow([periodo["inicio"].strftime("%Y-%m-%d %H:%M:%S"),
+                        fin.strftime("%Y-%m-%d %H:%M:%S"),
+                        str(fin - periodo["inicio"]).split(".")[0], lanz_sesion])
+        total_hist += lanz_sesion
+        sesiones_hist += 1
+        print(f"[periodo] cerrado: {lanz_sesion} lanzamientos")
+        periodo["inicio"] = None
+        lanz_sesion = 0
+
+    abrir_periodo()
+
     while True:
         # --- botones ---
         acc = estado_panel["accion"]
         estado_panel["accion"] = None
         if acc == "INICIAR":
             activo, AUTOCAST, estado, t_estado = True, True, "lanzar", time.time()
+            abrir_periodo()
         elif acc == "DETENER":
             activo = False
+            cerrar_periodo()
         elif acc == "REINICIAR":
             coord = prev = None
             estado, t_estado = "lanzar", time.time()
             activo = True
+            abrir_periodo()
         elif acc == "APAGAR":
             break
 
@@ -316,26 +404,44 @@ def main():
             vista = frame.copy()
             ahora = time.time()
 
-            if estado == "lanzar" and activo:
+            permitido = activo and en_horario()
+
+            if estado == "lanzar" and permitido:
                 if AUTOCAST:
-                    lanzar_cebo(); print("[1] cebo lanzado (auto)")
+                    lanzar_cebo()
+                    lanz_sesion += 1
+                    print(f"[1] cebo lanzado (auto)  #{lanz_sesion}")
                 estado, t_estado, coord, prev = "esperar", ahora, None, None
+                estables.clear()
 
+            # deteccion cruda (coords de pantalla); dibujamos el candidato tenue
             center, caja = detectar_anzuelo(frame, agua, cfg, prev)
+            raw = None
             if center is not None:
-                prev, visto_t = center, ahora
-                sx, sy = bbox["left"] + center[0], bbox["top"] + center[1]
-                if estado == "esperar" and ahora - t_estado > 1.0:
-                    coord, estado = (sx, sy), "vigilar"
-                    registrar("cebo_cayo", sx, sy)
-                    print(f"[ojo] cebo en pantalla ({sx},{sy})")
+                prev = center
+                raw = (bbox["left"] + center[0], bbox["top"] + center[1])
                 x0, y0, bw, bh = caja
-                cv2.rectangle(vista, (x0, y0), (x0 + bw, y0 + bh), (0, 230, 0), 2)
+                cv2.rectangle(vista, (x0, y0), (x0 + bw, y0 + bh), (90, 90, 90), 1)
+            estables.append(raw)
 
-            # fin de tirada -> relanzar, PERO esperando 5 s tras una mordida
-            if activo and estado in ("esperar", "vigilar"):
-                fin = (ahora - visto_t > 2.5 and coord is not None) or \
-                      ahora - t_estado > 28
+            # CLAVE: solo confirmamos el anzuelo si la deteccion es ESTABLE (no salta)
+            confirmado = confirmar_estable(estables)
+            if confirmado is not None and estado in ("esperar", "vigilar"):
+                visto_t = ahora
+                if coord is None:
+                    registrar("cebo_cayo", *confirmado)
+                    print(f"[ojo] anzuelo estable en {confirmado}")
+                coord = confirmado
+                if estado == "esperar":
+                    estado = "vigilar"
+                cx, cy = confirmado[0] - bbox["left"], confirmado[1] - bbox["top"]
+                cv2.circle(vista, (cx, cy), 7, (0, 230, 0), 2)
+            elif coord is not None and ahora - visto_t > 1.5:
+                coord = None   # se perdio el anzuelo -> limpiar la coordenada
+
+            # fin de tirada -> relanzar (si no hubo anzuelo estable, reintenta)
+            if permitido and estado in ("esperar", "vigilar"):
+                fin = (coord is None and ahora - t_estado > 4) or ahora - t_estado > 28
                 if fin and ahora - ult_mordida > ESPERA_TRAS_MORDIDA:
                     estado, t_estado = "lanzar", ahora
 
@@ -372,6 +478,29 @@ def main():
             except Exception:
                 pass
 
+            # --- escribir estado para la ventana CMD aparte (JSON) ---
+            if coord is not None and ahora < alerta_hasta:
+                est_cmd = "mordida"
+            elif coord is not None:
+                est_cmd = "anzuelo"
+            elif not en_horario():
+                est_cmd = "fuera_horario"
+            else:
+                est_cmd = "buscando"
+            datos_cmd = {
+                "estado": est_cmd,
+                "x": coord[0] if coord else 0,
+                "y": coord[1] if coord else 0,
+                "lanz_sesion": lanz_sesion,
+                "total": total_hist + lanz_sesion,
+                "sesiones": sesiones_hist + (1 if periodo["inicio"] else 0),
+            }
+            try:
+                with open(COORD_FILE, "w", encoding="utf-8") as fc:
+                    json.dump(datos_cmd, fc)
+            except Exception:
+                pass
+
         # panel
         try:
             cv2.imshow(PANEL, dibujar_panel(activo, AUTOCAST, beep_on,
@@ -385,7 +514,9 @@ def main():
         elif t == ord(' '):
             AUTOCAST = not AUTOCAST
         elif t == ord('c'):
-            lanzar_cebo(); estado, t_estado, coord, prev = "esperar", time.time(), None, None
+            lanzar_cebo()
+            lanz_sesion += 1
+            estado, t_estado, coord, prev = "esperar", time.time(), None, None
         elif t == ord('w'):
             roi = np.array(sct.grab(bbox))[:, :, :3]
             agua = [int(np.median(cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)[:, :, i]))
@@ -406,7 +537,13 @@ def main():
         elif t == ord('b'):
             beep_on = not beep_on
 
+    cerrar_periodo()
     oido.parar()
+    try:
+        if cmd_proc:
+            cmd_proc.terminate()
+    except Exception:
+        pass
     cv2.destroyAllWindows()
     print("Fin.  -  PROYECTO PESCA WOW por", AUTOR)
 
